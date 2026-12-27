@@ -1388,6 +1388,8 @@ HTML_PAGE = r"""
 
 <title>Twiggy Genie</title>
 
+<meta name="theme-color" content="#ff5a1f">
+
 <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;800&display=swap" rel="stylesheet">
 
 <link rel="icon" href="data:,">
@@ -1711,6 +1713,70 @@ header h1{margin:0}
 #gate form{padding:20px}
 
 .banner{height:200px}
+
+}
+
+body{-webkit-tap-highlight-color:transparent;overflow-x:hidden}
+
+button,.rest{touch-action:manipulation}
+
+/* phones and tablets */
+
+@media(max-width:1024px){
+
+main{grid-template-columns:minmax(0,1fr);margin-bottom:100px}
+
+main>section:nth-child(2){position:static;max-height:none;overflow:visible}
+
+#nav{display:flex;position:fixed;left:0;right:0;bottom:0;justify-content:center;background:#fff;border-top:1px solid #eee;box-shadow:0 -4px 16px #0000000d;padding:6px 6px calc(6px + env(safe-area-inset-bottom));gap:4px;z-index:10}
+
+#nav button{flex:1;max-width:140px;min-height:52px;background:none;color:#20202a;font-size:12px;padding:6px 2px;box-shadow:none}
+
+#nav #cartBar{background:#ff5a1f;color:#fff}
+
+#toast{bottom:100px}
+
+.panel{scroll-margin-top:64px}
+
+input,select{font-size:16px;min-height:46px}
+
+button{min-height:44px}
+
+}
+
+/* phones */
+
+@media(max-width:600px){
+
+main{padding:0 8px}
+
+.panel{padding:12px;border-radius:18px}
+
+.top{padding:0 10px}
+
+.chips,#cityChips,#dishChips{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
+
+.chips button{flex:none}
+
+#cats span{width:68px;height:68px;font-size:34px}
+
+#restaurants{grid-template-columns:minmax(0,1fr);gap:12px}
+
+.rest{display:grid;grid-template-columns:112px minmax(0,1fr)}
+
+.cover{height:100%;min-height:120px;font-size:44px}
+
+.info{padding:10px}
+
+.dishPhoto{height:170px}
+
+header{flex-direction:row;justify-content:space-between;padding:8px 12px}
+
+header button{min-height:36px;font-size:12px;padding:6px 10px}
+
+.gatebox{border-radius:22px}
+
+.art{height:150px;min-height:150px}
 
 }
 
