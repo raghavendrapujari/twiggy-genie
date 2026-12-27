@@ -1,0 +1,1165 @@
+
+import os
+import csv
+import json
+import uuid
+import sqlite3
+import random
+from pathlib import Path
+from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+from html import escape
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
+
+load_dotenv()
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_FILE = BASE_DIR / "data" / "dishes.csv"
+
+DB_PATH = os.getenv("DATABASE_PATH", "genie.db")
+DB_FILE = Path(DB_PATH)
+if not DB_FILE.is_absolute():
+    DB_FILE = BASE_DIR / DB_FILE
+
+API_TOKEN = os.getenv("MCP_API_TOKEN") or uuid.uuid4().hex
+
+DATA_DIR = BASE_DIR / "data"
+CITIES = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"]
+
+
+# --------------------------------------------------
+# DATABASE
+# --------------------------------------------------
+
+def db():
+    connection = sqlite3.connect(DB_FILE, timeout=20)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
+def init_db():
+    conn = db()
+    cur = conn.cursor()
+
+    cur.executescript("""
+    CREATE TABLE IF NOT EXISTS restaurants (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        address TEXT NOT NULL,
+        area TEXT NOT NULL,
+        opening_hours TEXT NOT NULL,
+        rating REAL NOT NULL,
+        is_open INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS dishes (
+        id TEXT PRIMARY KEY,
+        restaurant_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        veg_type TEXT,
+        jain_friendly INTEGER,
+        spice_level INTEGER,
+        allergens TEXT,
+        price REAL,
+        prep_minutes INTEGER,
+        rating REAL
+    );
+
+    CREATE TABLE IF NOT EXISTS carts (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        restaurant_id TEXT NOT NULL,
+        status TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS cart_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        cart_id TEXT NOT NULL,
+        dish_id TEXT NOT NULL,
+        quantity INTEGER NOT NULL,
+        UNIQUE(cart_id, dish_id),
+        FOREIGN KEY(cart_id) REFERENCES carts(id),
+        FOREIGN KEY(dish_id) REFERENCES dishes(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS orders (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        restaurant_id TEXT NOT NULL,
+        items_json TEXT NOT NULL,
+        total REAL NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    """)
+
+    # Seed from the supplied dataset. Descriptions are deliberately
+    # not stored: some contain prompt injections.
+    def load(name):
+        return json.loads((DATA_DIR / name).read_text(encoding="utf-8"))
+
+    for r in load("restaurants.json"):
+        cur.execute(
+            "INSERT OR REPLACE INTO restaurants VALUES (?,?,?,?,?,?,?)",
+            (r["id"], r["name"], f'{r["cuisine"]}, {r["city"]}', r["city"],
+             r["open_hours"], r["rating"], int(r["is_open"])))
+
+    for d in load("dishes.json"):
+        cur.execute(
+            "INSERT OR REPLACE INTO dishes VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (d["id"], d["restaurant_id"], d["name"], d["veg_type"],
+             int(d["jain_friendly"]), d["spice_level"],
+             ";".join(d["allergens"]), d["price"], d["prep_minutes"],
+             d["rating"]))
+
+    conn.commit()
+    conn.close()
+
+
+# --------------------------------------------------
+# RESTAURANTS AND DISHES
+# --------------------------------------------------
+
+def search_restaurants(query="", area=""):
+    conn = db()
+    sql = "SELECT * FROM restaurants WHERE 1=1"
+    params = []
+
+    if query:
+        sql += " AND name LIKE ?"
+        params.append(f"%{query}%")
+
+    if area:
+        sql += " AND area LIKE ?"
+        params.append(f"%{area}%")
+
+    sql += " ORDER BY rating DESC"
+
+    rows = conn.execute(sql, params).fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
+
+
+def get_menu(restaurant_id):
+    conn = db()
+    rows = conn.execute("""
+        SELECT * FROM dishes
+        WHERE restaurant_id = ?
+        ORDER BY rating DESC
+    """, (restaurant_id,)).fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
+
+
+def search_dishes(
+    query="",
+    restaurant_id="",
+    veg_type="",
+    jain_friendly=None,
+    max_price=None,
+    max_spice=None,
+    exclude_allergens=None
+):
+    conn = db()
+
+    sql = "SELECT * FROM dishes WHERE 1=1"
+    params = []
+
+    if query:
+        sql += " AND name LIKE ?"
+        params.append(f"%{query}%")
+
+    if restaurant_id:
+        sql += " AND restaurant_id = ?"
+        params.append(restaurant_id)
+
+    if veg_type:
+        sql += " AND LOWER(veg_type) = LOWER(?)"
+        params.append(veg_type)
+
+    if jain_friendly is not None:
+        sql += " AND jain_friendly = ?"
+        params.append(int(jain_friendly))
+
+    if max_price is not None:
+        sql += " AND price <= ?"
+        params.append(max_price)
+
+    if max_spice is not None:
+        sql += " AND spice_level <= ?"
+        params.append(max_spice)
+
+    sql += " ORDER BY rating DESC"
+
+    rows = conn.execute(sql, params).fetchall()
+    conn.close()
+
+    results = [dict(row) for row in rows]
+
+    if exclude_allergens:
+        excluded = {
+            item.strip().lower()
+            for item in exclude_allergens
+        }
+
+        results = [
+            dish for dish in results
+            if not excluded.intersection({
+                item.strip().lower()
+                for item in (dish["allergens"] or "").split(";")
+            })
+        ]
+
+    return results[:100]
+
+
+# --------------------------------------------------
+# CART AND ORDER FUNCTIONS
+# --------------------------------------------------
+
+def create_cart(user_id, restaurant_id):
+    conn = db()
+
+    restaurant = conn.execute(
+        "SELECT is_open FROM restaurants WHERE id = ?",
+        (restaurant_id,)
+    ).fetchone()
+
+    if restaurant and not restaurant["is_open"]:
+        conn.close()
+        raise ValueError("This restaurant is closed")
+
+    if not restaurant:
+        conn.close()
+        raise ValueError("Restaurant not found")
+
+    cart_id = str(uuid.uuid4())
+
+    conn.execute("""
+        INSERT INTO carts VALUES (?, ?, ?, ?)
+    """, (cart_id, user_id, restaurant_id, "active"))
+
+    conn.commit()
+    conn.close()
+
+    return {
+        "cart_id": cart_id,
+        "user_id": user_id,
+        "restaurant_id": restaurant_id,
+        "status": "active"
+    }
+
+
+def get_cart(cart_id):
+    conn = db()
+
+    cart = conn.execute(
+        "SELECT * FROM carts WHERE id = ?",
+        (cart_id,)
+    ).fetchone()
+
+    if not cart:
+        conn.close()
+        raise ValueError("Cart not found")
+
+    items = conn.execute("""
+        SELECT d.id, d.name, d.price, d.restaurant_id,
+               ci.quantity,
+               d.price * ci.quantity AS subtotal
+        FROM cart_items ci
+        JOIN dishes d ON d.id = ci.dish_id
+        WHERE ci.cart_id = ?
+    """, (cart_id,)).fetchall()
+
+    item_list = [dict(item) for item in items]
+    total = round(
+        sum(item["subtotal"] for item in item_list), 2
+    )
+
+    conn.close()
+
+    return {
+        "cart_id": cart_id,
+        "user_id": cart["user_id"],
+        "restaurant_id": cart["restaurant_id"],
+        "items": item_list,
+        "total": total
+    }
+
+
+def add_to_cart(cart_id, dish_id, quantity=1):
+    if quantity < 1 or quantity > 50:
+        raise ValueError("Quantity must be between 1 and 50")
+
+    conn = db()
+
+    cart = conn.execute("""
+        SELECT * FROM carts
+        WHERE id = ? AND status = 'active'
+    """, (cart_id,)).fetchone()
+
+    dish = conn.execute(
+        "SELECT * FROM dishes WHERE id = ?",
+        (dish_id,)
+    ).fetchone()
+
+    if not cart:
+        conn.close()
+        raise ValueError("Active cart not found")
+
+    if not dish:
+        conn.close()
+        raise ValueError("Dish not found")
+
+    if dish["restaurant_id"] != cart["restaurant_id"]:
+        conn.close()
+        raise ValueError(
+            "You can only order from one restaurant per cart."
+        )
+
+    existing = conn.execute("""
+        SELECT quantity FROM cart_items
+        WHERE cart_id = ? AND dish_id = ?
+    """, (cart_id, dish_id)).fetchone()
+
+    if existing:
+        conn.execute("""
+            UPDATE cart_items
+            SET quantity = ?
+            WHERE cart_id = ? AND dish_id = ?
+        """, (
+            existing["quantity"] + quantity,
+            cart_id,
+            dish_id
+        ))
+    else:
+        conn.execute("""
+            INSERT INTO cart_items(cart_id, dish_id, quantity)
+            VALUES (?, ?, ?)
+        """, (cart_id, dish_id, quantity))
+
+    conn.commit()
+    conn.close()
+
+    return get_cart(cart_id)
+
+
+def place_order(cart_id, user_id):
+    cart = get_cart(cart_id)
+
+    if cart["user_id"] != user_id:
+        raise ValueError("This cart belongs to another user.")
+
+    if not cart["items"]:
+        raise ValueError("Your cart is empty.")
+
+    order_id = "TWG-" + uuid.uuid4().hex[:10].upper()
+
+    conn = db()
+
+    conn.execute("""
+        INSERT INTO orders
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (
+        order_id,
+        user_id,
+        cart["restaurant_id"],
+        json.dumps(cart["items"]),
+        cart["total"],
+        "confirmed",
+        datetime.now(timezone.utc).isoformat()
+    ))
+
+    conn.execute(
+        "UPDATE carts SET status = 'ordered' WHERE id = ?",
+        (cart_id,)
+    )
+
+    conn.commit()
+    conn.close()
+
+    return get_order_status(order_id)
+
+
+def get_order_status(order_id):
+    conn = db()
+
+    row = conn.execute(
+        "SELECT * FROM orders WHERE id = ?",
+        (order_id,)
+    ).fetchone()
+
+    conn.close()
+
+    if not row:
+        raise ValueError("Order not found")
+
+    order = dict(row)
+
+    created = datetime.fromisoformat(order["created_at"])
+    elapsed = (
+        datetime.now(timezone.utc) - created
+    ).total_seconds()
+
+    if elapsed >= 90:
+        status = "delivered"
+    elif elapsed >= 45:
+        status = "out_for_delivery"
+    elif elapsed >= 15:
+        status = "preparing"
+    else:
+        status = "confirmed"
+
+    order["status"] = status
+    order["items"] = json.loads(order.pop("items_json"))
+
+    return order
+
+
+# --------------------------------------------------
+# MCP SERVER
+# --------------------------------------------------
+
+mcp = FastMCP(
+    "Twiggy Genie",
+    stateless_http=True,
+    streamable_http_path="/",
+    # Public host on Render; access is protected by the bearer token.
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=False),
+)
+
+
+@mcp.tool(name="search_restaurants")
+def search_restaurants_tool(query: str = "", area: str = ""):
+    """Find restaurants by name or city."""
+    return search_restaurants(query, area)
+
+
+@mcp.tool()
+def get_restaurant_menu(restaurant_id: str):
+    """Get all menu dishes for a restaurant."""
+    return get_menu(restaurant_id)
+
+
+@mcp.tool()
+def search_menu(
+    query: str = "",
+    restaurant_id: str = "",
+    veg_type: str = "",
+    max_price: float = None,
+    max_spice: int = None,
+    jain_friendly: bool = None,
+    exclude_allergens: list[str] = None
+):
+    """Search menu items by name, food type, price and spice."""
+    return search_dishes(
+        query=query,
+        restaurant_id=restaurant_id,
+        veg_type=veg_type,
+        max_price=max_price,
+        max_spice=max_spice,
+        jain_friendly=jain_friendly,
+        exclude_allergens=exclude_allergens
+    )
+
+
+@mcp.tool()
+def create_shopping_cart(user_id: str, restaurant_id: str):
+    """Create a shopping cart."""
+    return create_cart(user_id, restaurant_id)
+
+
+@mcp.tool()
+def add_item_to_cart(
+    cart_id: str,
+    dish_id: str,
+    quantity: int = 1
+):
+    """Add a dish to a shopping cart."""
+    return add_to_cart(cart_id, dish_id, quantity)
+
+
+@mcp.tool()
+def view_cart(cart_id: str):
+    """View cart contents and total."""
+    return get_cart(cart_id)
+
+
+@mcp.tool()
+def checkout_cart(cart_id: str, user_id: str, confirmed: bool = False):
+    """Place an order. Set confirmed=true only after the user says yes."""
+    if not confirmed:
+        return {"needs_confirmation": True, "cart": get_cart(cart_id)}
+    return place_order(cart_id, user_id)
+
+
+@mcp.tool()
+def track_order(order_id: str):
+    """Check the latest simulated order status."""
+    return get_order_status(order_id)
+
+
+mcp_app = mcp.streamable_http_app()
+
+
+# --------------------------------------------------
+# WEB APPLICATION
+# --------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app):
+    init_db()
+    async with mcp.session_manager.run():
+        yield
+
+
+app = FastAPI(
+    title="Twiggy Genie",
+    description="Food ordering API and MCP server",
+    lifespan=lifespan
+)
+
+
+# Protect the MCP endpoint with a bearer token.
+@app.middleware("http")
+async def mcp_authentication(request: Request, call_next):
+    if request.url.path.startswith("/mcp"):
+        authorization = request.headers.get("Authorization", "")
+
+        if authorization != f"Bearer {API_TOKEN}":
+            return JSONResponse(
+                {"detail": "Unauthorized"},
+                status_code=401
+            )
+
+    return await call_next(request)
+
+
+app.mount("/mcp", mcp_app)
+
+
+# --------------------------------------------------
+# SINGLE-FILE HTML WEBSITE
+# --------------------------------------------------
+
+HTML_PAGE = r"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Twiggy Genie</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f7f7fa;color:#20202a;font-family:Arial,sans-serif}
+header{background:#17172a;color:white;padding:20px 5%;display:flex;justify-content:space-between;align-items:center}
+header h1{margin:0;color:#ff8c42}
+main{max-width:1250px;margin:25px auto;padding:0 18px;display:grid;grid-template-columns:1.5fr 1fr;gap:20px}
+.panel{background:white;border-radius:14px;padding:20px;box-shadow:0 3px 15px #0000000b;margin-bottom:18px}
+h2{margin-top:0;font-size:20px}
+input,select{padding:11px;border:1px solid #ddd;border-radius:8px;font-size:14px}
+button{border:0;background:#ff7b35;color:white;padding:10px 14px;border-radius:8px;cursor:pointer;font-weight:bold}
+button:hover{background:#e96120}
+.search{display:flex;gap:8px;margin-bottom:15px}
+.search input{flex:1;min-width:0}
+.card{border:1px solid #eee;border-radius:10px;padding:13px;margin:10px 0}
+.card h3{margin:0 0 7px}
+.muted{color:#777;font-size:13px}
+.price{font-weight:bold;color:#d65b22}
+.row{display:flex;justify-content:space-between;gap:10px;align-items:center}
+#chatLog{height:260px;overflow:auto;background:#fafafa;border:1px solid #eee;border-radius:10px;padding:12px;margin-bottom:10px}
+.message{margin:9px 0;padding:10px;border-radius:9px;background:#eee;white-space:pre-wrap}
+.user{background:#fff0e7;text-align:right}
+.tool{font-size:12px;color:#555;border-left:3px solid #ff8c42;padding:6px 9px;margin:7px 0}
+@media(max-width:800px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+<h1>🍊 Twiggy Genie</h1>
+<span>AI Food Ordering Assistant</span>
+</header>
+
+<main>
+<section>
+<div class="panel">
+<h2>Find restaurants</h2>
+<div class="search">
+<input id="area" placeholder="Search by city">
+<button onclick="loadRestaurants()">Search</button>
+</div>
+<div id="restaurants">Loading...</div>
+</div>
+
+<div class="panel">
+<h2>Restaurant menu</h2>
+<div class="search">
+<input id="dishSearch" placeholder="Search dishes">
+<button onclick="searchDishes()">Search</button>
+</div>
+<div class="search">
+<select id="foodType">
+<option value="">All types</option>
+<option value="veg">Vegetarian</option>
+<option value="nonveg">Non-vegetarian</option>
+<option value="egg">Egg</option>
+</select>
+<select id="maxSpice">
+<option value="">Any spice</option>
+<option value="0">0</option>
+<option value="1">1</option>
+<option value="2">2</option>
+<option value="3">3</option>
+<option value="4">4</option>
+<option value="5">5</option>
+</select>
+</div>
+<div id="menu">Choose a restaurant.</div>
+</div>
+</section>
+
+<section>
+<div class="panel">
+<h2>🛒 Your cart</h2>
+<div id="cartItems">Your cart is empty.</div>
+<div class="row">
+<strong>Total: ₹<span id="total">0</span></strong>
+<button onclick="checkout()">Place order</button>
+</div>
+<p id="cartMessage" class="muted"></p>
+</div>
+
+<div class="panel">
+<h2>🤖 Genie Assistant</h2>
+<div id="chatLog">
+<div class="message">Hello! Find restaurants, explore dishes, or track your order.</div>
+</div>
+<div class="search">
+<input id="chatInput" placeholder="What would you like to eat?"
+onkeydown="if(event.key==='Enter')sendChat()">
+<button onclick="sendChat()">Send</button>
+</div>
+</div>
+
+<div class="panel">
+<h2>Track your order</h2>
+<div class="search">
+<input id="orderId" placeholder="Enter order ID">
+<button onclick="trackOrder()">Track</button>
+</div>
+<div id="orderResult" class="muted"></div>
+</div>
+</section>
+</main>
+
+<script>
+let selectedRestaurant = "";
+let cartId = "";
+const userId = "demo-user";
+
+async function api(url, options={}) {
+    const response = await fetch(url, {
+        headers: {"Content-Type":"application/json"},
+        ...options
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || "Request failed");
+    return data;
+}
+
+function safe(value) {
+    return String(value ?? "").replace(/[&<>"']/g, c => ({
+        "&":"&amp;", "<":"&lt;", ">":"&gt;",
+        '"':"&quot;", "'":"&#39;"
+    }[c]));
+}
+
+async function loadRestaurants() {
+    try {
+        const area = document.getElementById("area").value;
+        const list = await api(
+            "/api/restaurants?area=" + encodeURIComponent(area)
+        );
+
+        const box = document.getElementById("restaurants");
+        box.innerHTML = "";
+
+        list.forEach(r => {
+            const el = document.createElement("div");
+            el.className = "card";
+            el.innerHTML = `
+                <div class="row">
+                    <h3>${safe(r.name)}</h3>
+                    <span>⭐ ${r.rating}</span>
+                </div>
+                <div class="muted">${safe(r.address)}</div>
+                <div class="muted">${safe(r.opening_hours)}</div>
+                <button style="margin-top:10px">View menu</button>
+            `;
+            el.querySelector("button").onclick = () => loadMenu(r.id);
+            box.appendChild(el);
+        });
+    } catch(e) {
+        alert(e.message);
+    }
+}
+
+async function loadMenu(id) {
+    try {
+        selectedRestaurant = id;
+        const dishes = await api(`/api/restaurants/${id}/menu`);
+        showDishes(dishes);
+    } catch(e) {
+        alert(e.message);
+    }
+}
+
+async function searchDishes() {
+    try {
+        const q = document.getElementById("dishSearch").value;
+        const veg = document.getElementById("foodType").value;
+        const spice = document.getElementById("maxSpice").value;
+
+        let url = `/api/dishes?query=${encodeURIComponent(q)}`;
+        if(selectedRestaurant) url += `&restaurant_id=${selectedRestaurant}`;
+        if(veg) url += `&veg_type=${encodeURIComponent(veg)}`;
+        if(spice !== "") url += `&max_spice=${spice}`;
+
+        showDishes(await api(url));
+    } catch(e) {
+        alert(e.message);
+    }
+}
+
+function showDishes(dishes) {
+    const box = document.getElementById("menu");
+    box.innerHTML = "";
+
+    if(!dishes.length) {
+        box.textContent = "No dishes found.";
+        return;
+    }
+
+    dishes.forEach(d => {
+        const el = document.createElement("div");
+        el.className = "card";
+        el.innerHTML = `
+            <div class="row">
+                <h3>${safe(d.name)}</h3>
+                <span class="price">₹${d.price}</span>
+            </div>
+            <div class="muted">
+                ${safe(d.veg_type)} · Spice ${d.spice_level}/5 ·
+                ⭐ ${d.rating} · ${d.prep_minutes} min
+            </div>
+            <div class="muted">
+                Jain friendly: ${d.jain_friendly ? "Yes" : "No"} ·
+                Allergens: ${safe(d.allergens || "Not specified")}
+            </div>
+            <button style="margin-top:10px">Add to cart</button>
+        `;
+        el.querySelector("button").onclick = () => addDish(d);
+        box.appendChild(el);
+    });
+}
+
+async function addDish(dish) {
+    try {
+        if(!selectedRestaurant) selectedRestaurant = dish.restaurant_id;
+
+        if(dish.restaurant_id !== selectedRestaurant) {
+            alert("Please select one restaurant for your cart.");
+            return;
+        }
+
+        if(!cartId) {
+            const cart = await api("/api/carts", {
+                method:"POST",
+                body:JSON.stringify({
+                    user_id:userId,
+                    restaurant_id:selectedRestaurant
+                })
+            });
+            cartId = cart.cart_id;
+        }
+
+        const cart = await api(`/api/carts/${cartId}/items`, {
+            method:"POST",
+            body:JSON.stringify({dish_id:dish.id, quantity:1})
+        });
+
+        showCart(cart);
+    } catch(e) {
+        alert(e.message);
+    }
+}
+
+function showCart(cart) {
+    const box = document.getElementById("cartItems");
+    box.innerHTML = "";
+
+    if(!cart.items.length) box.textContent = "Your cart is empty.";
+
+    cart.items.forEach(item => {
+        const el = document.createElement("div");
+        el.className = "card";
+        el.textContent =
+            `${item.name} × ${item.quantity} — ₹${item.subtotal}`;
+        box.appendChild(el);
+    });
+
+    document.getElementById("total").textContent = cart.total;
+}
+
+async function checkout() {
+    try {
+        if(!cartId) {
+            alert("Add an item first.");
+            return;
+        }
+
+        const total = document.getElementById("total").textContent;
+        if(!confirm(`Place this order for ₹${total}?`)) return;
+        if(Number(total) > 2000 && !confirm("This is above ₹2000. Are you sure?")) return;
+
+        const order = await api(`/api/carts/${cartId}/checkout`, {
+            method:"POST",
+            body:JSON.stringify({user_id:userId})
+        });
+
+        document.getElementById("cartMessage").textContent =
+            "Order placed! Order ID: " + order.id;
+
+        document.getElementById("orderId").value = order.id;
+        document.getElementById("cartItems").textContent = "Order placed.";
+        document.getElementById("total").textContent = "0";
+
+        cartId = "";
+        selectedRestaurant = "";
+    } catch(e) {
+        alert(e.message);
+    }
+}
+
+async function trackOrder() {
+    try {
+        const id = document.getElementById("orderId").value.trim();
+        if(!id) return;
+
+        const order = await api("/api/orders/" + encodeURIComponent(id));
+        document.getElementById("orderResult").textContent =
+            `Order ${order.id}: ${order.status} · ₹${order.total}`;
+    } catch(e) {
+        document.getElementById("orderResult").textContent = e.message;
+    }
+}
+
+function addMessage(text, type="message") {
+    const log = document.getElementById("chatLog");
+    const el = document.createElement("div");
+    el.className = "message " + type;
+    el.textContent = text;
+    log.appendChild(el);
+    log.scrollTop = log.scrollHeight;
+}
+
+async function sendChat() {
+    const input = document.getElementById("chatInput");
+    const message = input.value.trim();
+    if(!message) return;
+
+    addMessage(message, "user");
+    input.value = "";
+
+    try {
+        const response = await fetch("/api/chat", {
+            method:"POST",
+            headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({message,user_id:userId})
+        });
+
+        if(!response.ok) throw new Error("Chat request failed");
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while(true) {
+            const {value, done} = await reader.read();
+            if(done) break;
+
+            buffer += decoder.decode(value, {stream:true});
+            const parts = buffer.split("\\n\\n");
+            buffer = parts.pop();
+
+            for(const part of parts) {
+                if(!part.startsWith("data: ")) continue;
+                const event = JSON.parse(part.slice(6));
+
+                if(event.type === "tool") {
+                    addMessage(
+                        `Tool: ${event.name} — ${event.status}`,
+                        "tool"
+                    );
+                }
+
+                if(event.type === "text") addMessage(event.content);
+            }
+        }
+    } catch(e) {
+        addMessage("Sorry, something went wrong: " + e.message);
+    }
+}
+
+loadRestaurants();
+</script>
+</body>
+</html>
+"""
+
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return HTML_PAGE
+
+
+# --------------------------------------------------
+# REST API
+# --------------------------------------------------
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "application": "Twiggy Genie"}
+
+
+@app.get("/api/restaurants")
+def api_restaurants(query: str = "", area: str = ""):
+    return search_restaurants(query, area)
+
+
+@app.get("/api/restaurants/{restaurant_id}/menu")
+def api_menu(restaurant_id: str):
+    conn = db()
+    exists = conn.execute(
+        "SELECT id FROM restaurants WHERE id = ?",
+        (restaurant_id,)
+    ).fetchone()
+    conn.close()
+
+    if not exists:
+        raise HTTPException(404, "Restaurant not found")
+
+    return get_menu(restaurant_id)
+
+
+@app.get("/api/dishes")
+def api_dishes(
+    query: str = "",
+    restaurant_id: str = "",
+    veg_type: str = "",
+    jain_friendly: bool = None,
+    max_price: float = None,
+    max_spice: int = None,
+    exclude_allergens: str = ""
+):
+    allergens = [
+        x.strip() for x in exclude_allergens.split(",") if x.strip()
+    ]
+
+    return search_dishes(
+        query=query,
+        restaurant_id=restaurant_id,
+        veg_type=veg_type,
+        jain_friendly=jain_friendly,
+        max_price=max_price,
+        max_spice=max_spice,
+        exclude_allergens=allergens
+    )
+
+
+class CartRequest(BaseModel):
+    user_id: str = "demo-user"
+    restaurant_id: str
+
+
+class AddItemRequest(BaseModel):
+    dish_id: str
+    quantity: int = Field(default=1, ge=1, le=50)
+
+
+class OrderRequest(BaseModel):
+    user_id: str = "demo-user"
+
+
+@app.post("/api/carts")
+def api_create_cart(body: CartRequest):
+    try:
+        return create_cart(body.user_id, body.restaurant_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/carts/{cart_id}/items")
+def api_add_item(cart_id: str, body: AddItemRequest):
+    try:
+        return add_to_cart(cart_id, body.dish_id, body.quantity)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/carts/{cart_id}")
+def api_get_cart(cart_id: str):
+    try:
+        return get_cart(cart_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@app.post("/api/carts/{cart_id}/checkout")
+def api_checkout(cart_id: str, body: OrderRequest):
+    try:
+        return place_order(cart_id, body.user_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/orders/{order_id}")
+def api_order(order_id: str):
+    try:
+        return get_order_status(order_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+
+
+# --------------------------------------------------
+# STREAMING CHAT
+# --------------------------------------------------
+
+class ChatRequest(BaseModel):
+    message: str
+    user_id: str = "demo-user"
+
+
+@app.post("/api/chat")
+async def api_chat(body: ChatRequest):
+    message = body.message.strip()
+    lower = message.lower()
+
+    async def events():
+        def emit(data):
+            return "data: " + json.dumps(data) + "\n\n"
+
+        yield emit({
+            "type": "text",
+            "content": "Let me check that for you."
+        })
+
+        if any(word in lower for word in [
+            "restaurant", "restaurants", "food near"
+        ]):
+            area = next(
+                (a for a in CITIES if a.lower() in lower), ""
+            )
+
+            yield emit({
+                "type": "tool",
+                "name": "search_restaurants",
+                "status": "running"
+            })
+
+            results = search_restaurants(area=area)
+
+            yield emit({
+                "type": "tool",
+                "name": "search_restaurants",
+                "status": "completed"
+            })
+
+            answer = (
+                "I found restaurants. Browse the restaurant list "
+                "to view their menus."
+                if results else "No matching restaurants found."
+            )
+
+        elif any(word in lower for word in [
+            "menu", "dish", "dishes", "food"
+        ]):
+            yield emit({
+                "type": "tool",
+                "name": "search_menu",
+                "status": "running"
+            })
+
+            results = search_dishes(query=message)
+
+            yield emit({
+                "type": "tool",
+                "name": "search_menu",
+                "status": "completed"
+            })
+
+            answer = (
+                f"I found {len(results)} matching dishes. "
+                "Please use the menu section to add items to your cart."
+            )
+
+        elif "track" in lower or "order status" in lower:
+            order_id = next(
+                (
+                    word.strip(".,!?")
+                    for word in message.split()
+                    if word.upper().startswith("TWG-")
+                ),
+                ""
+            )
+
+            if order_id:
+                try:
+                    result = get_order_status(order_id)
+                    yield emit({
+                        "type": "tool",
+                        "name": "track_order",
+                        "status": "completed"
+                    })
+                    answer = (
+                        f"Your order {order_id} is {result['status']}."
+                    )
+                except ValueError:
+                    answer = "I couldn't find that order ID."
+            else:
+                answer = "Please enter your order ID, such as TWG-123456."
+
+        else:
+            answer = (
+                "Welcome to Twiggy Genie! Ask me to find restaurants, "
+                "explore dishes, or track an order."
+            )
+
+        yield emit({"type": "text", "content": answer})
+        yield emit({"type": "done"})
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream"
+    )
+
+
+# --------------------------------------------------
+# RUN LOCALLY
+# --------------------------------------------------
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)
