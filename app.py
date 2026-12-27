@@ -716,6 +716,52 @@ def add_to_cart(cart_id, dish_id, quantity=1):
 
 
 
+def set_quantity(cart_id, dish_id, quantity):
+
+    conn = db()
+
+    cart = conn.execute(
+
+        "SELECT id FROM carts WHERE id = ? AND status = 'active'",
+
+        (cart_id,)).fetchone()
+
+    if not cart:
+
+        conn.close()
+
+        raise ValueError("Active cart not found")
+
+
+
+    if quantity == 0:
+
+        conn.execute(
+
+            "DELETE FROM cart_items WHERE cart_id = ? AND dish_id = ?",
+
+            (cart_id, dish_id))
+
+    else:
+
+        conn.execute(
+
+            "UPDATE cart_items SET quantity = ? "
+
+            "WHERE cart_id = ? AND dish_id = ?",
+
+            (quantity, cart_id, dish_id))
+
+    conn.commit()
+
+    conn.close()
+
+    return get_cart(cart_id)
+
+
+
+
+
 def place_order(cart_id, user_id):
 
     cart = get_cart(cart_id)
@@ -1320,6 +1366,16 @@ header h1{margin:0}
 
 .steps div.done{background:#e5f7e9;color:#176b30;font-weight:600}
 
+.qty{display:flex;align-items:center;gap:12px}
+
+.qty button{width:44px;height:44px;padding:0;font-size:22px}
+
+.card>.row .remove{background:#fdecea;color:#b3261e}
+
+#pay>div{max-height:92vh;overflow:auto}
+
+#pay input{width:100%}
+
 </style>
 
 </head>
@@ -1542,13 +1598,23 @@ onkeydown="if(event.key==='Enter')sendChat()">
 
 <h2 style="margin:0">Pay ₹<span id="payAmount"></span></h2>
 
-<div class="muted">Demo payment: no money is charged.</div>
+<div class="muted">Test checkout. No money is charged.</div>
 
-<button onclick="pay('PhonePe')">PhonePe (demo)</button>
+<input id="phone" type="tel" inputmode="numeric" maxlength="10" autocomplete="tel-national" placeholder="10-digit mobile number">
 
-<button onclick="pay('Google Pay')">Google Pay (demo)</button>
+<input id="address" autocomplete="street-address" placeholder="House no, street, area">
 
-<button onclick="pay('Paytm')">Paytm (demo)</button>
+<button onclick="useLocation()">📍 Use my current location</button>
+
+<small id="locText">Your details stay on this device only.</small>
+
+<strong>Choose payment</strong>
+
+<button onclick="pay('PhonePe')">PhonePe</button>
+
+<button onclick="pay('Google Pay')">Google Pay</button>
+
+<button onclick="pay('Paytm')">Paytm</button>
 
 <button onclick="pay('Cash on delivery')">Cash on delivery</button>
 
@@ -1922,9 +1988,35 @@ function showCart(cart) {
 
         el.className = "card";
 
-        el.textContent =
+        el.innerHTML = `
 
-            `${item.name} × ${item.quantity} — ₹${item.subtotal}`;
+            <strong>${safe(item.name)}</strong>
+
+            <div class="row" style="margin-top:8px">
+
+                <div class="qty">
+
+                    <button aria-label="Decrease">−</button>
+
+                    <strong>${item.quantity}</strong>
+
+                    <button aria-label="Increase">+</button>
+
+                </div>
+
+                <span class="price">₹${item.subtotal}</span>
+
+                <button class="remove">🗑 Remove</button>
+
+            </div>`;
+
+        const [minus, plus, remove] = el.querySelectorAll("button");
+
+        minus.onclick = () => changeQty(item.id, item.quantity - 1);
+
+        plus.onclick = () => changeQty(item.id, item.quantity + 1);
+
+        remove.onclick = () => changeQty(item.id, 0);
 
         box.appendChild(el);
 
@@ -1936,7 +2028,7 @@ function showCart(cart) {
 
     const bar = document.getElementById("cartBar");
 
-    bar.textContent = `🛒 ₹${cart.total}`;
+    bar.textContent = cart.items.length ? `🛒 ₹${cart.total}` : "🛒 Cart";
 
 }
 
@@ -1945,6 +2037,28 @@ function showCart(cart) {
 let cartData = null;
 
 let paying = false;
+
+let spot = "";
+
+
+
+function useLocation() {
+
+    const text = document.getElementById("locText");
+
+    if(!navigator.geolocation) return text.textContent = "Location not supported. Type your address.";
+
+    text.textContent = "Finding your location...";
+
+    navigator.geolocation.getCurrentPosition(pos => {
+
+        spot = `${pos.coords.latitude.toFixed(5)},${pos.coords.longitude.toFixed(5)}`;
+
+        text.textContent = `✅ Current location added (${spot})`;
+
+    }, () => text.textContent = "Location not allowed. Type your address.");
+
+}
 
 let trackTimer;
 
@@ -2008,9 +2122,37 @@ async function withCart(action) {
 
 
 
+let changing = false;
+
+async function changeQty(id, quantity) {
+
+    if(changing || quantity > 50) return;
+
+    changing = true;
+
+    try {
+
+        showCart(await withCart(() => api(`/api/carts/${cartId}/items/${id}`,
+
+            {method:"PUT", body:JSON.stringify({quantity})})));
+
+    } catch(e) {
+
+        alert(e.message);
+
+    } finally {
+
+        changing = false;
+
+    }
+
+}
+
+
+
 function checkout() {
 
-    if(!cartId) return alert("Add an item first.");
+    if(!cartId || !cartData.items.length) return alert("Add an item first.");
 
     document.getElementById("payAmount").textContent = cartData.total;
 
@@ -2030,17 +2172,47 @@ async function pay(method) {
 
     if(paying) return;
 
+    const phone = document.getElementById("phone").value.trim();
+
+    const address = document.getElementById("address").value.trim();
+
+    if(!/^[6-9]\d{9}$/.test(phone)) return alert("Enter a valid 10-digit mobile number.");
+
+    if(!address) return alert("Enter your delivery address.");
+
+    const details = {phone, address, spot};
+
+    remember("details", details);
+
     if(cartData.total > 2000 && !confirm("This order is above ₹2000. Continue?")) return;
 
     paying = true;
 
+    const box = document.querySelector("#pay > div");
+
+    const buttons = box.querySelectorAll("button");
+
+    const note = box.querySelector(".muted");
+
+    buttons.forEach(b => b.disabled = true);
+
+    note.textContent = `⏳ Processing ${method}... (test, no money charged)`;
+
     try {
+
+        await new Promise(done => setTimeout(done, 1500));
+
+        const paid = method === "Cash on delivery"
+
+            ? "Pay on delivery" : "Payment successful (test)";
+
+        toast("✅ " + paid);
 
         const order = await withCart(() =>
 
             send(`/api/carts/${cartId}/checkout`, {user_id:userId}));
 
-        remember("order:" + order.id, {...order, method});
+        remember("order:" + order.id, {...order, method, paid, ...details});
 
         remember("cart", null);
 
@@ -2060,7 +2232,7 @@ async function pay(method) {
 
         document.getElementById("cartMessage").textContent =
 
-            `✅ Order placed (${method}). Order ID: ${order.id}`;
+            `✅ ${paid}. Order placed with ${method}. Order ID: ${order.id}`;
 
         document.getElementById("orderId").value = order.id;
 
@@ -2079,6 +2251,10 @@ async function pay(method) {
     } finally {
 
         paying = false;
+
+        buttons.forEach(b => b.disabled = false);
+
+        note.textContent = "Test checkout. No money is charged.";
 
     }
 
@@ -2132,7 +2308,11 @@ async function trackOrder() {
 
         `<strong>${safe(order.id)}</strong> · ₹${order.total}` +
 
-        (saved ? ` · ${safe(saved.method)}` : "") +
+        (saved ? ` · ${safe(saved.method)}<br>${safe(saved.paid || "")}` +
+
+            (saved.address ? `<br>Deliver to: ${safe(saved.address)} · ${safe(saved.phone)}` : "") +
+
+            (saved.spot ? `<br><a href="https://www.google.com/maps?q=${encodeURIComponent(saved.spot)}" target="_blank" rel="noopener">View location on map</a>` : "") : "") +
 
         `<div class="steps">` + labels.map((l, n) =>
 
@@ -2430,6 +2610,12 @@ chips("dishChips", ["Biryani","Dosa","Paneer","Chicken","Idli"], dish => {
 
 showOrderChips(savedOrders());
 
+const oldDetails = recall("details", {});
+
+document.getElementById("phone").value = oldDetails.phone || "";
+
+document.getElementById("address").value = oldDetails.address || "";
+
 const oldCart = recall("cart", null);
 
 if(oldCart && oldCart.items.length) {
@@ -2655,6 +2841,30 @@ def api_add_item(cart_id: str, body: AddItemRequest):
     try:
 
         return add_to_cart(cart_id, body.dish_id, body.quantity)
+
+    except ValueError as exc:
+
+        raise HTTPException(400, str(exc))
+
+
+
+
+
+class QuantityRequest(BaseModel):
+
+    quantity: int = Field(ge=0, le=50)
+
+
+
+
+
+@app.put("/api/carts/{cart_id}/items/{dish_id}")
+
+def api_set_quantity(cart_id: str, dish_id: str, body: QuantityRequest):
+
+    try:
+
+        return set_quantity(cart_id, dish_id, body.quantity)
 
     except ValueError as exc:
 
