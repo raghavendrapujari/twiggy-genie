@@ -10,6 +10,8 @@ import sqlite3
 
 import random
 
+import re
+
 from math import radians, sin, cos, asin, sqrt
 
 from pathlib import Path
@@ -93,6 +95,26 @@ def db():
     connection.execute("PRAGMA foreign_keys = ON")
 
     return connection
+
+
+
+
+
+def hotel_name(rid):
+
+    first = ["Annapurna", "Saffron", "Tulsi", "Malabar", "Charminar",
+
+             "Konkan", "Mysore", "Punjab", "Marigold", "Coromandel",
+
+             "Banyan", "Peacock", "Cardamom", "Lotus", "Nawabi",
+
+             "Godavari", "Spice Route", "Jasmine", "Tamarind", "Sahyadri"]
+
+    last = ["Kitchen", "Bhavan", "Dining", "Rasoi", "Foods", "Cafe"]
+
+    n = int(rid[1:]) - 1
+
+    return f"{first[n % 20]} {last[n // 20 % 6]}"
 
 
 
@@ -230,7 +252,7 @@ def init_db():
 
             "INSERT OR REPLACE INTO restaurants VALUES (?,?,?,?,?,?,?,?,?)",
 
-            (r["id"], r["name"], f'{r["cuisine"]}, {r["city"]}', r["city"],
+            (r["id"], hotel_name(r["id"]), f'{r["cuisine"]}, {r["city"]}', r["city"],
 
              r["open_hours"], r["rating"], int(r["is_open"]), r["lat"], r["lng"]))
 
@@ -1376,6 +1398,14 @@ header h1{margin:0}
 
 #pay input{width:100%}
 
+.dishPhoto{height:160px;border-radius:14px;margin-bottom:10px;display:grid;place-items:center;font-size:60px;overflow:hidden;background:linear-gradient(135deg,#ffe3cf,#fff3c9)}
+
+.dishPhoto img,.thumb img{width:100%;height:100%;object-fit:cover}
+
+.thumb{overflow:hidden;width:64px;height:64px}
+
+#chatLog{height:420px;position:relative}
+
 </style>
 
 </head>
@@ -1386,7 +1416,7 @@ header h1{margin:0}
 
 <h1>🍊 Twiggy Genie</h1>
 
-<span>AI Food Ordering Assistant</span>
+<span>Smart Food Ordering Assistant</span>
 
 </header>
 
@@ -1534,7 +1564,7 @@ onkeydown="if(event.key==='Enter')searchDishes()">
 
 
 
-<div class="panel">
+<div class="panel" id="chatPanel">
 
 <h2>🤖 Genie Assistant</h2>
 
@@ -1580,6 +1610,8 @@ onkeydown="if(event.key==='Enter')sendChat()">
 
 </main>
 
+<p class="muted" style="text-align:center">Food photos are representative, from Wikipedia / Wikimedia Commons.</p>
+
 <nav id="nav">
 
 <button onclick="goTo('homePanel')">🏠<br>Home</button>
@@ -1587,6 +1619,8 @@ onkeydown="if(event.key==='Enter')sendChat()">
 <button onclick="goTo('menuPanel')">🍽️<br>Menu</button>
 
 <button id="cartBar" onclick="goTo('cartPanel')">🛒<br>Cart</button>
+
+<button onclick="goTo('chatPanel')">🤖<br>Chat</button>
 
 <button onclick="goTo('trackPanel')">📦<br>Track</button>
 
@@ -1722,7 +1756,7 @@ async function loadRestaurants() {
 
                 <div class="row">
 
-                    <h3><span class="thumb">${icon(r.address)}</span>${safe(r.name)}</h3>
+                    <h3><span class="thumb" data-photo="${photo(r.address)}">${icon(r.address)}</span>${safe(r.name)}</h3>
 
                     <span>⭐ ${r.rating}</span>
 
@@ -1824,9 +1858,7 @@ async function searchDishes() {
 
 
 
-function showDishes(dishes) {
-
-    const box = document.getElementById("menu");
+function showDishes(dishes, box = document.getElementById("menu")) {
 
     box.innerHTML = "";
 
@@ -1860,9 +1892,11 @@ function showDishes(dishes) {
 
         el.innerHTML = `
 
+            <div class="dishPhoto" data-photo="${photo(d.name)}">${icon(d.name)}</div>
+
             <div class="row">
 
-                <h3><span class="thumb">${icon(d.name)}</span>${safe(d.name)}</h3>
+                <h3>${safe(d.name)}</h3>
 
                 <span class="price">₹${d.price}</span>
 
@@ -2396,7 +2430,7 @@ async function sendChat() {
 
             buffer += decoder.decode(value, {stream:true});
 
-            const parts = buffer.split("\\n\\n");
+            const parts = buffer.split("\n\n");
 
             buffer = parts.pop();
 
@@ -2425,6 +2459,20 @@ async function sendChat() {
 
 
                 if(event.type === "text") addMessage(event.content);
+
+                if(event.type === "dishes" && event.items.length) {
+
+                    const log = document.getElementById("chatLog");
+
+                    const picks = document.createElement("div");
+
+                    log.appendChild(picks);
+
+                    showDishes(event.items, picks);
+
+                    log.scrollTop = picks.offsetTop - log.offsetTop;
+
+                }
 
             }
 
@@ -2521,6 +2569,66 @@ function icon(text) {
     return found ? found[1] : "🍽️";
 
 }
+
+
+
+// Representative photos from Wikipedia; the icon stays if none loads
+
+function photo(text) {
+
+    const pages = [["biryani","Biryani"],["dosa","Dosa"],["idli","Idli"],
+
+        ["fish","Fried_fish"],["butter chicken","Butter_chicken"],["paneer","Paneer_tikka"],
+
+        ["jamun","Gulab_jamun"],["thali","Thali"],["roll","Kati_roll"],["fried rice","Fried_rice"],
+
+        ["noodle","Chow_mein"],["pizza","Pizza"],["burger","Hamburger"],["upma","Upma"],
+
+        ["chaat","Chaat"],["naan","Naan"],["samosa","Samosa"],["chicken","Chicken_curry"],
+
+        ["dessert","Gulab_jamun"],["seafood","Fried_fish"],["chinese","Chow_mein"],
+
+        ["south","Dosa"],["north","Thali"]];
+
+    const found = pages.find(([word]) => text.toLowerCase().includes(word));
+
+    return found ? found[1] : "";
+
+}
+
+const photos = {};
+
+function loadPhotos() {
+
+    document.querySelectorAll("[data-photo]").forEach(async el => {
+
+        const page = el.dataset.photo;
+
+        delete el.dataset.photo;
+
+        if(!page) return;
+
+        photos[page] ||= fetch("https://en.wikipedia.org/api/rest_v1/page/summary/" + page)
+
+            .then(r => r.json()).then(j => j.thumbnail?.source).catch(() => null);
+
+        const src = await photos[page];
+
+        if(!src) return;
+
+        const img = new Image();
+
+        img.alt = page.replace("_", " ");
+
+        img.onload = () => el.replaceChildren(img);
+
+        img.src = src;
+
+    });
+
+}
+
+new MutationObserver(loadPhotos).observe(document.body, {childList:true, subtree:true});
 
 
 
@@ -2940,209 +3048,153 @@ class ChatRequest(BaseModel):
 
 
 
+def assistant(message):
+
+    text = message.lower()
+
+    order = re.search(r"twg-[0-9a-f]+", text)
+
+    if order:
+
+        try:
+
+            o = get_order_status(order.group().upper())
+
+            return f"Order {o['id']}: {o['status'].replace('_', ' ')}.", []
+
+        except ValueError:
+
+            return "I couldn't find that order ID.", []
+
+
+
+    words = {"peanut": "peanut", "tree nut": "tree_nut", "cashew": "tree_nut",
+
+             "dairy": "dairy", "milk": "dairy", "gluten": "gluten",
+
+             "egg": "egg", "soy": "soy", "shellfish": "shellfish"}
+
+    avoid = set()
+
+    if re.search(r"\bno\b|without|allerg|free", text):
+
+        for word, code in words.items():
+
+            if re.search(rf"(no|without|allergic to)\s+{word}|{word}s?[ -](free|allergy)", text):
+
+                avoid.add(code)
+
+        if re.search(r"(no|without|allergic to)\s+nuts?|nut allergy", text):
+
+            avoid |= {"peanut", "tree_nut"}
+
+        if "allerg" in text and not avoid:
+
+            return "Which allergy? Try: no peanuts, no dairy, gluten free.", []
+
+
+
+    price = re.search(r"(?:under|below|within|less than|rs\.?|₹)\s*(\d+)", text)
+
+    dish = next((w for w in ["biryani", "dosa", "idli", "paneer", "chicken",
+
+                             "fish", "mutton", "prawn", "rice", "noodle",
+
+                             "roll", "thali", "jamun", "paratha", "curry"]
+
+                 if w in text and w not in avoid), "")
+
+    nonveg = bool(re.search(r"non[ -]?veg", text))
+
+    veg = not nonveg and bool(re.search(r"\bveg|vegetarian", text))
+
+    jain = "jain" in text
+
+    spicy = "spicy" in text
+
+    city = next((c for c in CITIES if c.lower() in text), "")
+
+
+
+    if not (price or dish or nonveg or veg or jain or spicy or city or avoid):
+
+        return ("Tell me what you'd like, for example: "
+
+                "spicy veg food under 300 in Bengaluru, no peanuts."), []
+
+
+
+    sql = ("SELECT d.* FROM dishes d JOIN restaurants r "
+
+           "ON r.id = d.restaurant_id WHERE r.is_open = 1 AND d.name LIKE ?")
+
+    params = [f"%{dish}%"]
+
+    for use, clause, value in (
+
+            (price, "d.price <= ?", float(price.group(1)) if price else 0),
+
+            (veg, "d.veg_type = ?", "veg"),
+
+            (nonveg, "d.veg_type = ?", "nonveg"),
+
+            (jain, "d.jain_friendly = ?", 1),
+
+            (spicy, "d.spice_level >= ?", 3),
+
+            (city, "r.area = ?", city)):
+
+        if use:
+
+            sql += " AND " + clause
+
+            params.append(value)
+
+
+
+    conn = db()
+
+    rows = [dict(x) for x in conn.execute(sql + " ORDER BY d.rating DESC", params)]
+
+    conn.close()
+
+    found = [d for d in rows
+
+             if not avoid & set((d["allergens"] or "").split(";"))][:3]
+
+
+
+    if not found:
+
+        return "No dishes match all of that. Try a higher price or fewer filters.", []
+
+    note = " Please confirm allergens with the restaurant." if avoid else ""
+
+    return f"Here are my top {len(found)} picks.{note}", found
+
+
+
+
+
 @app.post("/api/chat")
 
 async def api_chat(body: ChatRequest):
 
-    message = body.message.strip()
-
-    lower = message.lower()
+    answer, dishes = assistant(body.message.strip())
 
 
 
     async def events():
 
-        def emit(data):
+        for event in ({"type": "text", "content": answer},
 
-            return "data: " + json.dumps(data) + "\n\n"
+                      {"type": "dishes", "items": dishes}):
 
+            yield "data: " + json.dumps(event) + "\n\n"
 
 
-        yield emit({
 
-            "type": "text",
-
-            "content": "Let me check that for you."
-
-        })
-
-
-
-        if any(word in lower for word in [
-
-            "restaurant", "restaurants", "food near"
-
-        ]):
-
-            area = next(
-
-                (a for a in CITIES if a.lower() in lower), ""
-
-            )
-
-
-
-            yield emit({
-
-                "type": "tool",
-
-                "name": "search_restaurants",
-
-                "status": "running"
-
-            })
-
-
-
-            results = search_restaurants(area=area)
-
-
-
-            yield emit({
-
-                "type": "tool",
-
-                "name": "search_restaurants",
-
-                "status": "completed"
-
-            })
-
-
-
-            answer = (
-
-                "I found restaurants. Browse the restaurant list "
-
-                "to view their menus."
-
-                if results else "No matching restaurants found."
-
-            )
-
-
-
-        elif any(word in lower for word in [
-
-            "menu", "dish", "dishes", "food"
-
-        ]):
-
-            yield emit({
-
-                "type": "tool",
-
-                "name": "search_menu",
-
-                "status": "running"
-
-            })
-
-
-
-            results = search_dishes(query=message)
-
-
-
-            yield emit({
-
-                "type": "tool",
-
-                "name": "search_menu",
-
-                "status": "completed"
-
-            })
-
-
-
-            answer = (
-
-                f"I found {len(results)} matching dishes. "
-
-                "Please use the menu section to add items to your cart."
-
-            )
-
-
-
-        elif "track" in lower or "order status" in lower:
-
-            order_id = next(
-
-                (
-
-                    word.strip(".,!?")
-
-                    for word in message.split()
-
-                    if word.upper().startswith("TWG-")
-
-                ),
-
-                ""
-
-            )
-
-
-
-            if order_id:
-
-                try:
-
-                    result = get_order_status(order_id)
-
-                    yield emit({
-
-                        "type": "tool",
-
-                        "name": "track_order",
-
-                        "status": "completed"
-
-                    })
-
-                    answer = (
-
-                        f"Your order {order_id} is {result['status']}."
-
-                    )
-
-                except ValueError:
-
-                    answer = "I couldn't find that order ID."
-
-            else:
-
-                answer = "Please enter your order ID, such as TWG-123456."
-
-
-
-        else:
-
-            answer = (
-
-                "Welcome to Twiggy Genie! Ask me to find restaurants, "
-
-                "explore dishes, or track an order."
-
-            )
-
-
-
-        yield emit({"type": "text", "content": answer})
-
-        yield emit({"type": "done"})
-
-
-
-    return StreamingResponse(
-
-        events(),
-
-        media_type="text/event-stream"
-
-    )
+    return StreamingResponse(events(), media_type="text/event-stream")
 
 
 
