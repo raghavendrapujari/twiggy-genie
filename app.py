@@ -1306,6 +1306,20 @@ header h1{margin:0}
 
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 
+#pay{position:fixed;inset:0;background:#0008;display:none;align-items:flex-end;justify-content:center;z-index:30}
+
+#pay.on{display:flex}
+
+#pay>div{background:#fff;width:100%;max-width:420px;padding:20px;border-radius:22px 22px 0 0;display:grid;gap:10px}
+
+@media(min-width:801px){#pay{align-items:center}#pay>div{border-radius:22px}}
+
+.steps{display:grid;gap:6px;margin-top:8px}
+
+.steps div{padding:9px 12px;border-radius:10px;background:#f1f1f4;color:#777}
+
+.steps div.done{background:#e5f7e9;color:#176b30;font-weight:600}
+
 </style>
 
 </head>
@@ -1523,6 +1537,24 @@ onkeydown="if(event.key==='Enter')sendChat()">
 </nav>
 
 <div id="toast" role="status"></div>
+
+<div id="pay"><div>
+
+<h2 style="margin:0">Pay ₹<span id="payAmount"></span></h2>
+
+<div class="muted">Demo payment: no money is charged.</div>
+
+<button onclick="pay('PhonePe')">PhonePe (demo)</button>
+
+<button onclick="pay('Google Pay')">Google Pay (demo)</button>
+
+<button onclick="pay('Paytm')">Paytm (demo)</button>
+
+<button onclick="pay('Cash on delivery')">Cash on delivery</button>
+
+<button onclick="closePay()" style="background:#777">Cancel</button>
+
+</div></div>
 
 
 
@@ -1850,13 +1882,7 @@ async function addDish(dish) {
 
 
 
-        const cart = await api(`/api/carts/${cartId}/items`, {
-
-            method:"POST",
-
-            body:JSON.stringify({dish_id:dish.id, quantity:1})
-
-        });
+        const cart = await withCart(() => postItem(dish.id, 1));
 
 
 
@@ -1875,6 +1901,10 @@ async function addDish(dish) {
 
 
 function showCart(cart) {
+
+    cartData = cart;
+
+    remember("cart", cart);
 
     const box = document.getElementById("cartItems");
 
@@ -1912,63 +1942,143 @@ function showCart(cart) {
 
 
 
-async function checkout() {
+let cartData = null;
+
+let paying = false;
+
+let trackTimer;
+
+
+
+function remember(key, value) {
+
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch(e) {}
+
+}
+
+function recall(key, fallback) {
+
+    try { return JSON.parse(localStorage.getItem(key)) || fallback; }
+
+    catch(e) { return fallback; }
+
+}
+
+function send(url, body) {
+
+    return api(url, {method:"POST", body:JSON.stringify(body)});
+
+}
+
+function postItem(dish_id, quantity) {
+
+    return send(`/api/carts/${cartId}/items`, {dish_id, quantity});
+
+}
+
+
+
+// The free server can restart and forget carts: rebuild from the browser copy
+
+async function withCart(action) {
+
+    try { return await action(); }
+
+    catch(e) {
+
+        if(!/cart not found/i.test(e.message)) throw e;
+
+        const cart = await send("/api/carts",
+
+            {user_id:userId, restaurant_id:cartRestaurant});
+
+        cartId = cart.cart_id;
+
+        const same = cartData && cartData.restaurant_id === cartRestaurant;
+
+        for(const item of same ? cartData.items : [])
+
+            await postItem(item.id, item.quantity);
+
+        return await action();
+
+    }
+
+}
+
+
+
+function checkout() {
+
+    if(!cartId) return alert("Add an item first.");
+
+    document.getElementById("payAmount").textContent = cartData.total;
+
+    document.getElementById("pay").classList.add("on");
+
+}
+
+function closePay() {
+
+    document.getElementById("pay").classList.remove("on");
+
+}
+
+
+
+async function pay(method) {
+
+    if(paying) return;
+
+    if(cartData.total > 2000 && !confirm("This order is above ₹2000. Continue?")) return;
+
+    paying = true;
 
     try {
 
-        if(!cartId) {
+        const order = await withCart(() =>
 
-            alert("Add an item first.");
+            send(`/api/carts/${cartId}/checkout`, {user_id:userId}));
 
-            return;
+        remember("order:" + order.id, {...order, method});
 
-        }
-
-
-
-        const total = document.getElementById("total").textContent;
-
-        if(!confirm(`Place this order for ₹${total}?`)) return;
-
-        if(Number(total) > 2000 && !confirm("This is above ₹2000. Are you sure?")) return;
-
-
-
-        const order = await api(`/api/carts/${cartId}/checkout`, {
-
-            method:"POST",
-
-            body:JSON.stringify({user_id:userId})
-
-        });
-
-
-
-        document.getElementById("cartMessage").textContent =
-
-            "Order placed! Order ID: " + order.id;
-
-
-
-        document.getElementById("orderId").value = order.id;
-
-        document.getElementById("cartItems").textContent = "Order placed.";
-
-        document.getElementById("total").textContent = "0";
-
-
-
-        document.getElementById("cartBar").textContent = "🛒 Cart";
+        remember("cart", null);
 
         saveOrder(order.id);
 
         cartId = "";
 
+        cartData = null;
+
         selectedRestaurant = "";
+
+        document.getElementById("cartItems").textContent = "Your cart is empty.";
+
+        document.getElementById("total").textContent = "0";
+
+        document.getElementById("cartBar").textContent = "🛒 Cart";
+
+        document.getElementById("cartMessage").textContent =
+
+            `✅ Order placed (${method}). Order ID: ${order.id}`;
+
+        document.getElementById("orderId").value = order.id;
+
+        closePay();
+
+        trackOrder();
+
+        goTo("trackPanel");
 
     } catch(e) {
 
+        closePay();
+
         alert(e.message);
+
+    } finally {
+
+        paying = false;
 
     }
 
@@ -1978,25 +2088,59 @@ async function checkout() {
 
 async function trackOrder() {
 
+    clearTimeout(trackTimer);
+
+    const id = document.getElementById("orderId").value.trim();
+
+    if(!id) return;
+
+    const saved = recall("order:" + id, null);
+
+    let order;
+
     try {
 
-        const id = document.getElementById("orderId").value.trim();
-
-        if(!id) return;
-
-
-
-        const order = await api("/api/orders/" + encodeURIComponent(id));
-
-        document.getElementById("orderResult").textContent =
-
-            `Order ${order.id}: ${order.status} · ₹${order.total}`;
+        order = await api("/api/orders/" + encodeURIComponent(id));
 
     } catch(e) {
 
-        document.getElementById("orderResult").textContent = e.message;
+        if(!saved) {
+
+            document.getElementById("orderResult").textContent = e.message;
+
+            return;
+
+        }
+
+        const age = (Date.now() - new Date(saved.created_at)) / 1000;
+
+        order = {...saved, status: age >= 90 ? "delivered" :
+
+            age >= 45 ? "out_for_delivery" :
+
+            age >= 15 ? "preparing" : "confirmed"};
 
     }
+
+    const steps = ["confirmed","preparing","out_for_delivery","delivered"];
+
+    const labels = ["✅ Confirmed","👨‍🍳 Preparing","🛵 Out for delivery","🎉 Delivered"];
+
+    const now = steps.indexOf(order.status);
+
+    document.getElementById("orderResult").innerHTML =
+
+        `<strong>${safe(order.id)}</strong> · ₹${order.total}` +
+
+        (saved ? ` · ${safe(saved.method)}` : "") +
+
+        `<div class="steps">` + labels.map((l, n) =>
+
+            `<div class="${n <= now ? "done" : ""}">${l}</div>`).join("") +
+
+        `</div>`;
+
+    if(order.status !== "delivered") trackTimer = setTimeout(trackOrder, 5000);
 
 }
 
@@ -2285,6 +2429,18 @@ chips("dishChips", ["Biryani","Dosa","Paneer","Chicken","Idli"], dish => {
 });
 
 showOrderChips(savedOrders());
+
+const oldCart = recall("cart", null);
+
+if(oldCart && oldCart.items.length) {
+
+    cartId = oldCart.cart_id;
+
+    cartRestaurant = selectedRestaurant = oldCart.restaurant_id;
+
+    showCart(oldCart);
+
+}
 
 loadRestaurants();
 
